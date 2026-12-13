@@ -2,54 +2,87 @@ name: Build and deploy Rame.wtf
 
 on:
   push:
-    branches:
-      - main
+    branches: [main]
+  workflow_dispatch:
 
-concurrency:
-  group: production-deploy
-  cancel-in-progress: true
+permissions:
+  contents: read
 
 jobs:
   check:
     runs-on: ubuntu-latest
-
+    timeout-minutes: 15
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Setup Node
-        uses: actions/setup-node@v4
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
         with:
           node-version: 22
           cache: npm
-
-      - name: Install dependencies
-        run: npm ci
-
-      - name: Check project
-        run: npm run check
-
-      - name: Build project
-        run: npm run build
+      - run: npm ci
+      - run: npm run check
+      - run: npm run build
 
   deploy:
     needs: check
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-
+    timeout-minutes: 20
+    concurrency:
+      group: production-deploy
+      cancel-in-progress: false
     steps:
-      - name: Deploy over SSH
-        uses: appleboy/ssh-action@v1
+      - uses: actions/checkout@v4
         with:
-          host: ${{ secrets.SSH_HOST }}
-          username: ${{ secrets.SSH_USER }}
-          key: ${{ secrets.SSH_PRIVATE_KEY }}
-          port: ${{ secrets.SSH_PORT }}
-          script: |
-            set -e
-            cd /home/rame/repos/rame-web
+          persist-credentials: false
+      - name: Skip superseded commits
+        id: revision
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          head=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)
+          if [[ "$head" == "$GITHUB_SHA" ]]; then
+            echo "current=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Skipping $GITHUB_SHA because main is now at $head."
+          fi
+      - name: Update only the site in the shared Compose stack
+        if: steps.revision.outputs.current == 'true'
+        env:
+          SSH_HOST: ${{ secrets.SSH_HOST }}
+          SSH_PORT: ${{ secrets.SSH_PORT || '22' }}
+          SSH_USER: ${{ secrets.SSH_USER }}
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          SSH_HOST_KEY: ${{ vars.SSH_HOST_KEY || secrets.SSH_HOST_KEY }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          : "${SSH_HOST:?Set SSH_HOST}" "${SSH_USER:?Set SSH_USER}"
+          : "${SSH_PRIVATE_KEY:?Set SSH_PRIVATE_KEY}" "${SSH_HOST_KEY:?Set SSH_HOST_KEY to the VPS public host key}"
+          [[ "$SSH_PORT" =~ ^[0-9]+$ ]]
+          umask 077
+          temp=$(mktemp -d)
+          trap 'rm -rf -- "$temp"' EXIT
+          printf '%s\n' "$SSH_PRIVATE_KEY" | tr -d '\r' > "$temp/key"
+          unset SSH_PRIVATE_KEY
+          printf 'rame-production %s\n' "$SSH_HOST_KEY" > "$temp/known_hosts"
 
-            git fetch origin main
-            git reset --hard origin/main
-
-            docker compose up -d --build --remove-orphans
-            docker image prune -f
+          # Archive the exact tested revision. No .git, local builds or secrets.
+          git archive --format=tar "$GITHUB_SHA" -- src static package.json package-lock.json tsconfig.json vite.config.ts > "$temp/site.tar"
+          ssh -F /dev/null -T -p "$SSH_PORT" -l "$SSH_USER" -i "$temp/key" \
+            -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
+            -o HostKeyAlias=rame-production -o UserKnownHostsFile="$temp/known_hosts" \
+            -o ConnectTimeout=15 -o ServerAliveInterval=20 -o ServerAliveCountMax=5 \
+            -- "$SSH_HOST" 'set -eu
+              cd "$HOME/rame"
+              test -x ./update-site.sh && test -s .env || {
+                echo "Install the shared stack in ~/rame first" >&2
+                exit 1
+              }
+              stage=$(mktemp -d)
+              trap "rm -rf -- \"\$stage\"" EXIT
+              tar -xf - -C "$stage"
+              ./update-site.sh "$stage"
+            ' < "$temp/site.tar"
